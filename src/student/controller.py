@@ -1,9 +1,9 @@
-"""TODO: select one public action from each immutable world observation."""
-
 from abc import ABC, abstractmethod
 from collections import deque
+from itertools import permutations
 
 from src.api import Position, WorldAction, WorldActionType
+
 MOVES = [
     (WorldActionType.MOVE_NORTH, -1, 0),
     (WorldActionType.MOVE_SOUTH, 1, 0),
@@ -23,13 +23,14 @@ def reconstruct_path(parent, target):
 class PathFinder(ABC):
 
     def __init__(self, graph):
-        self.graph = graph  
+        self.graph = graph
+
     @abstractmethod
     def can_enter(self, cell, enemies):
         pass
 
     def find_path(self, start, goal, enemies):
-        parent = {start: None}  
+        parent = {start: None}
         queue = deque()
         queue.append(start)
 
@@ -65,10 +66,10 @@ class BoldPathFinder(PathFinder):
 class AgentController:
 
     def __init__(self) -> None:
-        self.graph = None   
+        self.graph = None
         self.careful = None
         self.bold = None
-        self.exit_distance = None 
+        self.exit_distance = None
 
     def make_graph(self, state):
         terrain = state.level.terrain
@@ -109,7 +110,6 @@ class AgentController:
         here = state.agent_position
         exit_cell = state.exit_position
 
-    
         direct = self.find_route(state, here, exit_cell)
         if direct is None:
             return WorldAction.wait()
@@ -128,42 +128,68 @@ class AgentController:
         action = self.take_step(state, route[0])
         return self.keep_safe(state, action)
 
-
     def pick_reward(self, state, here, direct):
-        if WorldActionType.COLLECT not in state.allowed_actions:
-            return None
-
         limit = state.max_turns
         if state.deadline_turn is not None:
             limit = min(limit, state.deadline_turn)
 
+        # coins not collected yet (keep the 6 nearest so it stays fast)
+        coins = [r for r in state.level.artifacts
+                 if r.artifact_id not in state.collected_artifact_ids]
+        if len(coins) == 0:
+            return None
+        coins.sort(key=lambda c: abs(c.position.row - here.row)
+                                 + abs(c.position.column - here.column))
+        coins = coins[:6]
+
+        exit_cell = state.exit_position
         spent = self.cost_so_far(state)
-        direct_cost = direct[1]
-        lost_direct = self.points_lost(state, spent + direct_cost + 1)  
-        best = None
-        best_profit = -1
-        for reward in state.level.artifacts:
-            if reward.artifact_id in state.collected_artifact_ids:
-                continue
 
-            to_reward = self.find_route(state, here, reward.position)
-            to_exit = self.find_route(state, reward.position, state.exit_position)
-            if to_reward is None or to_exit is None:
-                continue
+        # remember routes between places so we don't search twice
+        legs = {}
 
-            
-            actions = to_reward[2] + 1 + to_exit[2] + 1
-            if state.turn + actions > limit:
-                continue
+        def leg(a, b):
+            if (a, b) not in legs:
+                legs[(a, b)] = self.find_route(state, a, b)
+            return legs[(a, b)]
 
-            total_cost = spent + to_reward[1] + 1 + to_exit[1] + 1 
-            lost = self.points_lost(state, total_cost)
-            profit = reward.value - (lost - lost_direct)
+        # option 0: take no coins, go straight to the exit
+        best_order = ()
+        best_score = -self.points_lost(state, spent + direct[1] + 1)
 
-            if profit >= 0 and profit > best_profit:
-                best = (reward, to_reward)
-                best_profit = profit
-        return best
+        # try every order of every group of coins
+        for size in range(1, len(coins) + 1):
+            for order in permutations(coins, size):
+                stops = [here] + [c.position for c in order] + [exit_cell]
+
+                total_cost = spent
+                total_actions = 0
+                possible = True
+                for a, b in zip(stops, stops[1:]):
+                    route = leg(a, b)
+                    if route is None:
+                        possible = False
+                        break
+                    total_cost += route[1]
+                    total_actions += route[2]
+                if not possible:
+                    continue
+
+                total_cost += len(order) + 1      # one COLLECT per coin + EXIT
+                total_actions += len(order) + 1
+                if state.turn + total_actions > limit:
+                    continue
+
+                score = sum(c.value for c in order) - self.points_lost(state, total_cost)
+                if score > best_score:
+                    best_score = score
+                    best_order = order
+
+        if len(best_order) == 0:
+            return None                            # skipping all coins is best
+
+        first = best_order[0]
+        return (first, leg(here, first.position))  # same format as before
 
     def cost_so_far(self, state):
         total = state.turn
@@ -177,7 +203,6 @@ class AgentController:
         if extra < 0:
             extra = 0
         return state.deduction_rate * extra
-
 
     def find_route(self, state, start, goal):
         enemies = self.enemies_on_map(state)
@@ -197,8 +222,8 @@ class AgentController:
             actions = moves
             for cell in path[1:]:
                 if cell in enemies:
-                    cost = cost + 1 + enemies[cell].encounter_penalty  
-                    actions = actions + 1                              
+                    cost = cost + 1 + enemies[cell].encounter_penalty
+                    actions = actions + 1
             if best is None or cost < best[1]:
                 best = (path, cost, actions)
         return best
@@ -217,7 +242,6 @@ class AgentController:
             enemies[enemy.position] = enemy
         return enemies
 
-
     def take_step(self, state, path):
         here = path[0]
         next_cell = path[1]
@@ -229,7 +253,6 @@ class AgentController:
         for move, row_change, column_change in MOVES:
             if Position(here.row + row_change, here.column + column_change) == next_cell:
                 return WorldAction(move)
-
 
     def patrol_cells(self, state):
         cells = set()
